@@ -15,7 +15,6 @@ import (
 	"encoding/pem"
 	"flag"
 	"fmt"
-	"io/ioutil"
 	"log"
 	"math"
 	"math/big"
@@ -38,15 +37,15 @@ type issuer struct {
 	cert *x509.Certificate
 }
 
-func getIssuer(keyFile, certFile string, alg x509.PublicKeyAlgorithm, reuseKey bool) (*issuer, error) {
-	keyContents, keyErr := ioutil.ReadFile(keyFile)
-	certContents, certErr := ioutil.ReadFile(certFile)
+func getIssuer(keyFile, certFile string, alg x509.PublicKeyAlgorithm, reuseKey bool, caCN string, caSerialSuffix bool, longLivedCA bool) (*issuer, error) {
+	keyContents, keyErr := os.ReadFile(keyFile)
+	certContents, certErr := os.ReadFile(certFile)
 	if os.IsNotExist(keyErr) && os.IsNotExist(certErr) {
-		err := makeIssuer(keyFile, certFile, alg)
+		err := makeIssuer(keyFile, certFile, alg, caCN, caSerialSuffix, longLivedCA)
 		if err != nil {
 			return nil, err
 		}
-		return getIssuer(keyFile, certFile, alg, false)
+		return getIssuer(keyFile, certFile, alg, false, caCN, caSerialSuffix, longLivedCA)
 	} else if keyErr != nil {
 		return nil, fmt.Errorf("%s (but %s exists)", keyErr, certFile)
 	} else if certErr != nil {
@@ -55,11 +54,11 @@ func getIssuer(keyFile, certFile string, alg x509.PublicKeyAlgorithm, reuseKey b
 			if err != nil {
 				return nil, fmt.Errorf("reading private key from %s: %s", keyFile, err)
 			}
-			_, err = makeRootCert(key, certFile)
+			_, err = makeRootCert(key, certFile, caCN, caSerialSuffix, longLivedCA)
 			if err != nil {
 				return nil, err
 			}
-			return getIssuer(keyFile, certFile, alg, false)
+			return getIssuer(keyFile, certFile, alg, false, caCN, caSerialSuffix, longLivedCA)
 		}
 		return nil, fmt.Errorf("%s (but %s exists)", certErr, keyFile)
 	}
@@ -118,12 +117,12 @@ func readCert(certContents []byte) (*x509.Certificate, error) {
 	return x509.ParseCertificate(block.Bytes)
 }
 
-func makeIssuer(keyFile, certFile string, alg x509.PublicKeyAlgorithm) error {
+func makeIssuer(keyFile, certFile string, alg x509.PublicKeyAlgorithm, caCN string, caSerialSuffix bool, longLivedCA bool) error {
 	key, err := makeKey(keyFile, alg)
 	if err != nil {
 		return err
 	}
-	_, err = makeRootCert(key, certFile)
+	_, err = makeRootCert(key, certFile, caCN, caSerialSuffix, longLivedCA)
 	if err != nil {
 		return err
 	}
@@ -133,13 +132,13 @@ func makeIssuer(keyFile, certFile string, alg x509.PublicKeyAlgorithm) error {
 func makeKey(filename string, alg x509.PublicKeyAlgorithm) (crypto.Signer, error) {
 	var key crypto.Signer
 	var err error
-	switch {
-	case alg == x509.RSA:
+	switch alg {
+	case x509.RSA:
 		key, err = rsa.GenerateKey(rand.Reader, 2048)
 		if err != nil {
 			return nil, err
 		}
-	case alg == x509.ECDSA:
+	case x509.ECDSA:
 		key, err = ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 		if err != nil {
 			return nil, err
@@ -164,7 +163,7 @@ func makeKey(filename string, alg x509.PublicKeyAlgorithm) (crypto.Signer, error
 	return key, nil
 }
 
-func makeRootCert(key crypto.Signer, filename string) (*x509.Certificate, error) {
+func makeRootCert(key crypto.Signer, filename string, caCN string, caSerialSuffix bool, longLivedCA bool) (*x509.Certificate, error) {
 	serial, err := rand.Int(rand.Reader, big.NewInt(math.MaxInt64))
 	if err != nil {
 		return nil, err
@@ -173,13 +172,24 @@ func makeRootCert(key crypto.Signer, filename string) (*x509.Certificate, error)
 	if err != nil {
 		return nil, err
 	}
+	cn := "MiniCA Root CA " + hex.EncodeToString(serial.Bytes()[:3])
+	if caCN != "" {
+		cn = caCN
+		if caSerialSuffix {
+			cn = cn + " Root CA " + hex.EncodeToString(serial.Bytes()[:3])
+		}
+	}
+	notAfter := time.Now().AddDate(100, 0, 0)
+	if !longLivedCA {
+		notAfter = time.Now().AddDate(100, 0, 0)
+	}
 	template := &x509.Certificate{
 		Subject: pkix.Name{
-			CommonName: "minica root ca " + hex.EncodeToString(serial.Bytes()[:3]),
+			CommonName: cn,
 		},
 		SerialNumber: serial,
 		NotBefore:    time.Now(),
-		NotAfter:     time.Now().AddDate(100, 0, 0),
+		NotAfter:     notAfter,
 
 		SubjectKeyId:          skid,
 		AuthorityKeyId:        skid,
@@ -221,7 +231,7 @@ func parseIPs(ipAddresses []string) ([]net.IP, error) {
 	return parsed, nil
 }
 
-func publicKeysEqual(a, b interface{}) (bool, error) {
+func publicKeysEqual(a, b any) (bool, error) {
 	aBytes, err := x509.MarshalPKIXPublicKey(a)
 	if err != nil {
 		return false, err
@@ -230,7 +240,7 @@ func publicKeysEqual(a, b interface{}) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return bytes.Compare(aBytes, bBytes) == 0, nil
+	return bytes.Equal(aBytes, bBytes), nil
 }
 
 func calculateSKID(pubKey crypto.PublicKey) ([]byte, error) {
@@ -251,7 +261,7 @@ func calculateSKID(pubKey crypto.PublicKey) ([]byte, error) {
 	return skid[:], nil
 }
 
-func sign(iss *issuer, domains []string, ipAddresses []string, alg x509.PublicKeyAlgorithm, reuseKey bool) (*x509.Certificate, error) {
+func sign(iss *issuer, domains []string, ipAddresses []string, alg x509.PublicKeyAlgorithm, reuseKey bool, longLivedEE bool) (*x509.Certificate, error) {
 	var cn string
 	if len(domains) > 0 {
 		cn = domains[0]
@@ -260,7 +270,7 @@ func sign(iss *issuer, domains []string, ipAddresses []string, alg x509.PublicKe
 	} else {
 		return nil, fmt.Errorf("must specify at least one domain name or IP address")
 	}
-	var cnFolder = strings.Replace(cn, "*", "_", -1)
+	var cnFolder = strings.ReplaceAll(cn, "*", "_")
 	err := os.Mkdir(cnFolder, 0700)
 	if err != nil && !os.IsExist(err) {
 		return nil, err
@@ -268,7 +278,7 @@ func sign(iss *issuer, domains []string, ipAddresses []string, alg x509.PublicKe
 	var keyFile = fmt.Sprintf("%s/key.pem", cnFolder)
 	var key crypto.Signer
 	if reuseKey {
-		keyContents, keyErr := ioutil.ReadFile(keyFile)
+		keyContents, keyErr := os.ReadFile(keyFile)
 		if keyErr == nil {
 			key, err = readPrivateKey(keyContents)
 			if err != nil {
@@ -290,6 +300,14 @@ func sign(iss *issuer, domains []string, ipAddresses []string, alg x509.PublicKe
 	if err != nil {
 		return nil, err
 	}
+	// Set the validity period to 2 years and 30 days, to satisfy the iOS and
+	// macOS requirements that all server certificates must have validity
+	// shorter than 825 days:
+	// https://derflounder.wordpress.com/2019/06/06/new-tls-security-requirements-for-ios-13-and-macos-catalina-10-15/
+	notAfter := time.Now().AddDate(2, 0, 30)
+	if longLivedEE {
+		notAfter = time.Now().AddDate(100, 0, 0)
+	}
 	template := &x509.Certificate{
 		DNSNames:    domains,
 		IPAddresses: parsedIPs,
@@ -298,11 +316,7 @@ func sign(iss *issuer, domains []string, ipAddresses []string, alg x509.PublicKe
 		},
 		SerialNumber: serial,
 		NotBefore:    time.Now(),
-		// Set the validity period to 2 years and 30 days, to satisfy the iOS and
-		// macOS requirements that all server certificates must have validity
-		// shorter than 825 days:
-		// https://derflounder.wordpress.com/2019/06/06/new-tls-security-requirements-for-ios-13-and-macos-catalina-10-15/
-		NotAfter: time.Now().AddDate(2, 0, 30),
+		NotAfter:     notAfter,
 
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
@@ -339,6 +353,10 @@ func main2() error {
 	var caKey = flag.String("ca-key", "minica-key.pem", "Root private key filename, PEM encoded.")
 	var caCert = flag.String("ca-cert", "minica.pem", "Root certificate filename, PEM encoded.")
 	var caAlg = flag.String("ca-alg", "ecdsa", "Algorithm for any new keypairs: RSA or ECDSA.")
+	var caCN = flag.String("ca-cn", "", "Custom CommonName for root CA certificate.")
+	var caSerialSuffix = flag.Bool("ca-serial-suffix", true, "Append 'Root CA SERIAL' suffix to custom CA name.")
+	var longLivedCA = flag.Bool("long-lived-ca", false, "Make Root CA certificate long-lived (100 years).")
+	var longLivedEE = flag.Bool("long-lived-ee", false, "Make end-entity certificates long-lived (100 years) instead of macOS-compliant (2y+30d).")
 	var reuseKeys = flag.Bool("reuse-keys", false, "If only the key file exists, reuse it to generate the certificate")
 	var domains = flag.String("domains", "", "Comma separated domain names to include as Server Alternative Names.")
 	var ipAddresses = flag.String("ip-addresses", "", "Comma separated IP addresses to include as Server Alternative Names.")
@@ -396,10 +414,10 @@ will not overwrite existing keys or certificates.
 			os.Exit(1)
 		}
 	}
-	issuer, err := getIssuer(*caKey, *caCert, alg, *reuseKeys)
+	issuer, err := getIssuer(*caKey, *caCert, alg, *reuseKeys, *caCN, *caSerialSuffix, *longLivedCA)
 	if err != nil {
 		return err
 	}
-	_, err = sign(issuer, domainSlice, ipSlice, alg, *reuseKeys)
+	_, err = sign(issuer, domainSlice, ipSlice, alg, *reuseKeys, *longLivedEE)
 	return err
 }

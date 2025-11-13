@@ -1,3 +1,3 @@
-module github.com/jsha/minica
+module github.com/emaballarin/minica
 
 go 1.25

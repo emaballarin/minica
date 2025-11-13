@@ -22,14 +22,14 @@ The certificate will have a validity of 2 years and 30 days.
 First, install the [Go tools](https://golang.org/dl/) and set up your `$GOPATH`.
 Then, run:
 
-`go install github.com/jsha/minica@latest`
+`go install github.com/emaballarin/minica@latest`
 
 When using Go 1.11 or newer you don't need a $GOPATH and can instead do the
 following:
 
 ```
 cd /ANY/PATH
-git clone https://github.com/jsha/minica.git
+git clone https://github.com/emaballarin/minica.git
 go build
 ## or
 # go install
