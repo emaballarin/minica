@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
@@ -16,7 +17,6 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"math"
 	"math/big"
 	"net"
 	"os"
@@ -96,6 +96,8 @@ func readPrivateKey(keyContents []byte) (crypto.Signer, error) {
 			return signer.(*rsa.PrivateKey), nil
 		case *ecdsa.PrivateKey:
 			return signer.(*ecdsa.PrivateKey), nil
+		case ed25519.PrivateKey:
+			return signer.(ed25519.PrivateKey), nil
 		default:
 			return nil, fmt.Errorf("unsupported PKCS8 key type: %t", t)
 		}
@@ -134,12 +136,17 @@ func makeKey(filename string, alg x509.PublicKeyAlgorithm) (crypto.Signer, error
 	var err error
 	switch alg {
 	case x509.RSA:
-		key, err = rsa.GenerateKey(rand.Reader, 2048)
+		key, err = rsa.GenerateKey(rand.Reader, 4096)
 		if err != nil {
 			return nil, err
 		}
 	case x509.ECDSA:
-		key, err = ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		key, err = ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+		if err != nil {
+			return nil, err
+		}
+	case x509.Ed25519:
+		_, key, err = ed25519.GenerateKey(rand.Reader)
 		if err != nil {
 			return nil, err
 		}
@@ -164,7 +171,9 @@ func makeKey(filename string, alg x509.PublicKeyAlgorithm) (crypto.Signer, error
 }
 
 func makeRootCert(key crypto.Signer, filename string, caCN string, caSerialSuffix bool, longLivedCA bool) (*x509.Certificate, error) {
-	serial, err := rand.Int(rand.Reader, big.NewInt(math.MaxInt64))
+	// Generate 160-bit random serial number (RFC 5280 recommendation)
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 160)
+	serial, err := rand.Int(rand.Reader, serialLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -179,8 +188,8 @@ func makeRootCert(key crypto.Signer, filename string, caCN string, caSerialSuffi
 			cn = cn + " Root CA " + hex.EncodeToString(serial.Bytes()[:3])
 		}
 	}
-	notAfter := time.Now().AddDate(100, 0, 0)
-	if !longLivedCA {
+	notAfter := time.Now().AddDate(2, 0, 30)
+	if longLivedCA {
 		notAfter = time.Now().AddDate(100, 0, 0)
 	}
 	template := &x509.Certificate{
@@ -296,7 +305,9 @@ func sign(iss *issuer, domains []string, ipAddresses []string, alg x509.PublicKe
 	if err != nil {
 		return nil, err
 	}
-	serial, err := rand.Int(rand.Reader, big.NewInt(math.MaxInt64))
+	// Generate 160-bit random serial number (RFC 5280 recommendation)
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 160)
+	serial, err := rand.Int(rand.Reader, serialLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -352,7 +363,7 @@ func split(s string) (results []string) {
 func main2() error {
 	var caKey = flag.String("ca-key", "minica-key.pem", "Root private key filename, PEM encoded.")
 	var caCert = flag.String("ca-cert", "minica.pem", "Root certificate filename, PEM encoded.")
-	var caAlg = flag.String("ca-alg", "ecdsa", "Algorithm for any new keypairs: RSA or ECDSA.")
+	var caAlg = flag.String("ca-alg", "ecdsa", "Algorithm for any new keypairs: RSA, ECDSA, or Ed25519.")
 	var caCN = flag.String("ca-cn", "", "Custom CommonName for root CA certificate.")
 	var caSerialSuffix = flag.Bool("ca-serial-suffix", true, "Append 'Root CA SERIAL' suffix to custom CA name.")
 	var longLivedCA = flag.Bool("long-lived-ca", false, "Make Root CA certificate long-lived (100 years).")
@@ -391,8 +402,10 @@ will not overwrite existing keys or certificates.
 	alg := x509.RSA
 	if strings.ToLower(*caAlg) == "ecdsa" {
 		alg = x509.ECDSA
+	} else if strings.ToLower(*caAlg) == "ed25519" {
+		alg = x509.Ed25519
 	} else if strings.ToLower(*caAlg) != "rsa" {
-		fmt.Printf("Unrecognized algorithm: %s (use RSA or ECDSA)\n", *caAlg)
+		fmt.Printf("Unrecognized algorithm: %s (use RSA, ECDSA, or Ed25519)\n", *caAlg)
 		os.Exit(1)
 	}
 	if len(flag.Args()) > 0 {
